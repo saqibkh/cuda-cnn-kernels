@@ -1,0 +1,85 @@
+name: GPU Simulator
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# the CUDA kernels and their GPU test and runs it on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). The simulator is functional
+# only, with no timing model, so it complements runs on real GPUs and does not
+# replace them.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-tests:
+    name: test_kernels (CUDA 13.0 and simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      # 90-virtual embeds PTX only, which the simulator runs, and the simulator
+      # needs a shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared
+
+      - name: Build
+        run: cmake --build build --target test_kernels -j3
+
+      # The test is run with the simulator's per-launch counters so the job can
+      # check that the kernels really ran on the simulated device.
+      - name: Test
+        run: |
+          set +e
+          timeout -s KILL 3000 vgpu run --gpu nvidia/h100 --counters ./build/test_kernels > test.out 2> test.err
+          rc=$?
+          set -e
+          grep -v '^\[vgpu\]\[counters\] ' test.err | tail -n 30
+          cat test.out
+          n=$(grep -c '^\[vgpu\]\[counters\] ' test.err || true)
+          echo "exit $rc, $n kernel launches"
+          # Expected launches per kernel, taken from a passing run.
+          bad=
+          [ "$n" = 107 ] || bad=1
+          for kc in gemm_naive:24 gemm_tiled:24 gemm_regblock:37 conv2d_direct_kernel:9 im2col_kernel:13; do
+            k=${kc%%:*}; want=${kc##*:}
+            got=$(grep -cE "^\[vgpu\]\[counters\] _Z[A-Za-z0-9_]*${k}" test.err || true)
+            echo "$k: $got launches (expected $want)"
+            [ "$got" = "$want" ] || bad=1
+          done
+          [ -z "$bad" ]
+          [ $rc -eq 0 ]
+          grep -q 'virtual GPU platform initialized: 1 x nvidia/h100' test.err
+          grep -q '^GPU: NVIDIA H100' test.out
+          grep -qx 'all 90 GPU checks passed' test.out
+          if grep -v '^\[vgpu\]\[counters\] ' test.err | cat - test.out | grep -qE 'VirtualGPU error|no CUDA-capable|CUDA error|FAIL|[Ss]kipp'; then
+            echo "::error::error, failure or skip message in the output"
+            exit 1
+          fi
